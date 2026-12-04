@@ -53,6 +53,13 @@ the watcher will:
    - `path` — absolute path of the renamed file
    - `created` / `updated` — current timestamp (`updated` refreshed on conflict)
 
+Files are only processed once their size and mtime have been unchanged for
+`UPLOAD_STABLE_SEC` seconds (partial uploads are ignored). Only `<body>` =
+`ddos-firewall` is ingested (the edge `deploy.sh` installs
+`dorian-ddos-firewall-*.tar.gz`); other bodies are skipped with a warning.
+If a plain upload hashes to a file that already exists under its hashed name,
+the duplicate plain file is deleted (logged).
+
 Files whose names already contain the `-<64 hex>.tar.gz` suffix are treated
 as already-ingested and skipped. Anything else under the directory is
 ignored.
@@ -109,11 +116,12 @@ services can share DB credentials).
 | -------------------- | ----------------------- | ------------------------------------ |
 | `DORIAN_UPLOAD_DIR`  | `/opt/dorian/uploads`   | Directory to poll                    |
 | `POLL_INTERVAL_SEC`  | `1`                     | Seconds between scans                |
+| `UPLOAD_STABLE_SEC`  | `5`                     | A file is processed only after its size and mtime are unchanged this long |
 | `LOG_LEVEL`          | `INFO`                  | Standard Python log level            |
 | `DB_HOST`            | `127.0.0.1`             | MySQL host                           |
 | `DB_PORT`            | `3306`                  | MySQL port                           |
 | `DB_USER`            | `root`                  | MySQL user                           |
-| `DB_PASSWORD`        | (empty)                 | MySQL password                       |
+| `DB_PASSWORD`        | **required**            | MySQL password; the watcher exits if unset (no built-in default) |
 | `DB_NAME`            | `lic`                   | MySQL database                       |
 
 ---

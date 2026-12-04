@@ -17,6 +17,12 @@ from the file; a wrong placeholder hash in the filename is corrected on rename.
 
 Rows are upserted into `versions` keyed by (version, os); uuid is the file
 content SHA-256 hex digest.
+
+A file is only processed once its size and mtime have not changed for
+UPLOAD_STABLE_SEC (default 5) seconds, so partial uploads are never hashed or
+registered. Only the `ddos-firewall` body is accepted (deploy.sh installs
+dorian-ddos-firewall-*.tar.gz); other bodies are skipped with a warning.
+DB_PASSWORD must be set in the environment (or a loaded .env file).
 """
 
 from __future__ import annotations
@@ -40,6 +46,9 @@ except ImportError:
 
 WATCH_DIR = Path(os.environ.get("DORIAN_UPLOAD_DIR", "/opt/dorian/uploads"))
 POLL_INTERVAL_SEC = float(os.environ.get("POLL_INTERVAL_SEC", "1"))
+STABLE_SEC = float(os.environ.get("UPLOAD_STABLE_SEC", "5"))
+# deploy.sh on the edge globs dorian-ddos-firewall-*.tar.gz; other bodies would never deploy.
+ACCEPTED_BODY = "ddos-firewall"
 
 # Optional OS segment: ubuntu-22.04, ubuntu-24.04, etc.
 _OS_SEGMENT = r"(?:-(?P<os>[a-z][a-z0-9]*-\d+(?:\.\d+)+))?"
@@ -56,9 +65,54 @@ RE_HASHED = re.compile(
 
 LOG = logging.getLogger("watch_uploads")
 
+# path -> (size, mtime_ns, monotonic time the current (size, mtime) was first seen)
+_stability: dict[str, tuple[int, int, float]] = {}
+# path -> (size, mtime_ns, sha256 hex); avoids re-hashing unchanged files every poll
+_digest_cache: dict[str, tuple[int, int, str]] = {}
+# paths already warned about (body / hash conflicts) so the log is not spammed every poll
+_warned: set[str] = set()
+
+
+def warn_once(key: str, msg: str, *args: Any) -> None:
+    if key in _warned:
+        return
+    _warned.add(key)
+    LOG.warning(msg, *args)
+
+
+def is_stable(path: Path, now: float) -> bool:
+    """True once size and mtime are unchanged for STABLE_SEC across polls."""
+    st = path.stat()
+    key = str(path)
+    prev = _stability.get(key)
+    if prev is None or prev[0] != st.st_size or prev[1] != st.st_mtime_ns:
+        _stability[key] = (st.st_size, st.st_mtime_ns, now)
+        if prev is None:
+            LOG.debug("waiting for upload to settle: %s", path.name)
+        return False
+    return now - prev[2] >= STABLE_SEC
+
+
+def cached_sha256(path: Path) -> str:
+    st = path.stat()
+    key = str(path)
+    hit = _digest_cache.get(key)
+    if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+        return hit[2]
+    digest = sha256_file(path)
+    _digest_cache[key] = (st.st_size, st.st_mtime_ns, digest)
+    return digest
+
+
+def _forget(path: Path) -> None:
+    key = str(path)
+    _stability.pop(key, None)
+    _digest_cache.pop(key, None)
+
 
 @dataclass(frozen=True)
 class ParsedTarball:
+    body: str
     version: str
     os_label: Optional[str]
 
@@ -69,7 +123,9 @@ def parse_tarball_name(name: str) -> Optional[ParsedTarball]:
         return None
     os_raw = m.groupdict().get("os")
     os_label = os_raw.strip().lower() if os_raw else None
-    return ParsedTarball(version=m.group("ver"), os_label=os_label or None)
+    return ParsedTarball(
+        body=m.group("body").lower(), version=m.group("ver"), os_label=os_label or None
+    )
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -83,12 +139,22 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def require_db_password() -> str:
+    pw = os.environ.get("DB_PASSWORD")
+    if pw is None:
+        raise RuntimeError(
+            "DB_PASSWORD is not set: export it or add it to odysseus/.env "
+            "(there is no built-in default password)"
+        )
+    return pw
+
+
 def db_connect():
     return pymysql.connect(
         host=os.environ.get("DB_HOST", "127.0.0.1"),
         port=int(os.environ.get("DB_PORT", "3306")),
         user=os.environ.get("DB_USER", "dorian"),
-        password=os.environ.get("DB_PASSWORD", "StrongPassword123!"),
+        password=require_db_password(),
         database=os.environ.get("DB_NAME", "lic"),
         autocommit=True,
         cursorclass=pymysql.cursors.DictCursor,
@@ -164,18 +230,41 @@ def hashed_filename(name: str, digest: str) -> str:
     )
 
 
-def ensure_hashed_path(path: Path, digest: str) -> Path:
+def ensure_hashed_path(path: Path, digest: str) -> Optional[Path]:
+    """Rename to the content-hash name. Returns None when the file must not be registered."""
     new_name = hashed_filename(path.name, digest)
     if new_name == path.name:
         return path
 
     new_path = path.parent / new_name
     if new_path.exists() and new_path.resolve() != path.resolve():
-        LOG.warning("target already exists, using existing file: %s", new_path)
-        return new_path
+        existing_digest = cached_sha256(new_path)
+        if existing_digest == digest:
+            # Same content already ingested under its hashed name: drop the duplicate upload
+            # instead of re-hashing it on every poll.
+            path.unlink()
+            _forget(path)
+            LOG.info(
+                "duplicate upload removed: %s (identical to existing %s)", path.name, new_name
+            )
+            return new_path
+        warn_once(
+            f"conflict:{path}",
+            "target %s exists but its content hash is %s, not %s; leaving %s untouched",
+            new_name,
+            existing_digest[:12] + "…",
+            digest[:12] + "…",
+            path.name,
+        )
+        return None
 
     old_name = path.name
+    st = path.stat()
     path.rename(new_path)
+    _forget(path)
+    # Rename keeps size/mtime: carry the digest and stability over to the new name.
+    _digest_cache[str(new_path)] = (st.st_size, st.st_mtime_ns, digest)
+    _stability[str(new_path)] = (st.st_size, st.st_mtime_ns, time.monotonic() - STABLE_SEC)
     LOG.info("renamed to content hash: %s -> %s", old_name, new_name)
     return new_path
 
@@ -185,8 +274,21 @@ def register_tarball(path: Path) -> None:
     if not parsed:
         return
 
-    digest = sha256_file(path)
+    if parsed.body != ACCEPTED_BODY:
+        warn_once(
+            f"body:{path}",
+            "skipping %s: body %r is not %r (deploy.sh only installs dorian-%s-*.tar.gz)",
+            path.name,
+            parsed.body,
+            ACCEPTED_BODY,
+            ACCEPTED_BODY,
+        )
+        return
+
+    digest = cached_sha256(path)
     final_path = ensure_hashed_path(path, digest)
+    if final_path is None:
+        return
     resolved = str(final_path.resolve())
 
     conn = db_connect()
@@ -225,6 +327,8 @@ def scan_once() -> None:
         LOG.debug("watch dir missing: %s", WATCH_DIR)
         return
 
+    now = time.monotonic()
+    present: set[str] = set()
     for path in sorted(WATCH_DIR.iterdir()):
         if not path.is_file():
             continue
@@ -235,12 +339,25 @@ def scan_once() -> None:
             LOG.debug("ignored (pattern): %s", path.name)
             continue
 
+        present.add(str(path))
         try:
+            if not is_stable(path, now):
+                continue
             register_tarball(path)
         except OSError as e:
             LOG.error("failed processing %s: %s", path, e)
         except pymysql.MySQLError as e:
             LOG.error("database error for %s: %s", path, e)
+
+    # Drop state for files that disappeared (renamed, deleted, moved away).
+    for cache in (_stability, _digest_cache):
+        for key in [k for k in cache if k not in present]:
+            # A just-renamed target is not in this scan's listing yet; keep it.
+            if not Path(key).exists():
+                cache.pop(key, None)
+    _warned.intersection_update(
+        {w for w in _warned if w.split(":", 1)[1] in present}
+    )
 
 
 def main() -> None:
@@ -254,10 +371,18 @@ def main() -> None:
         load_dotenv(here / ".env")
         load_dotenv(here.parent / "deploy_license" / ".env")
 
+    try:
+        if require_db_password() == "":
+            LOG.warning("DB_PASSWORD is set but empty")
+    except RuntimeError as e:
+        LOG.error("%s", e)
+        sys.exit(2)
+
     LOG.info(
-        "watching %s every %ss (DB %s/%s)",
+        "watching %s every %ss, stable after %ss (DB %s/%s)",
         WATCH_DIR,
         POLL_INTERVAL_SEC,
+        STABLE_SEC,
         os.environ.get("DB_HOST", "127.0.0.1"),
         os.environ.get("DB_NAME", "lic"),
     )
